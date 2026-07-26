@@ -22,7 +22,7 @@ export async function pingHealthchecksOnce() {
     } catch {}
 
     try {
-      https.get('https://samomotivaciya.onrender.com/health/').on('error', () => {});
+      https.get('https://samomotivaciya-1.onrender.com/health/').on('error', () => {});
     } catch {}
 
     try {
