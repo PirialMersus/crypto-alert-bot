@@ -7,6 +7,7 @@ import {
   resolveUserLang
 } from "../cache.js";
 import {
+  buildAskNoteKeyboard,
   buildAskSlKeyboard,
   buildCancelButton,
   buildDirectionKeyboard,
@@ -227,42 +228,15 @@ export function registerTextHandlers(bot) {
 
         const lang = await resolveUserLang(ctx.from.id);
         if (text === (String(lang).startsWith('en') ? '⏭️ Skip SL' : '⏭️ Без SL')) {
-          try {
-            const {alertsCollection: ac} = await import('../db/db.js');
-            const beforeInsertCount = await ac.countDocuments({userId: ctx.from.id}).catch(() => currentCount);
-            if (beforeInsertCount >= limit) {
-              await ctx.reply(String(lang).startsWith('en') ? `You already have ${beforeInsertCount} alerts — limit ${limit}.` : `У тебя уже ${beforeInsertCount} алертов — достигнут лимит ${limit}. Если нужно увеличить лимит, напиши мне: @pirial_gena`, getMainMenuSync(ctx.from.id, lang));
-              ctx.session = {};
-              return;
-            }
-
-            await ac.insertOne({
-              userId: ctx.from.id,
-              symbol: ctx.session.symbol,
-              condition: ctx.session.alertCondition,
-              price: ctx.session.alertPrice,
-              type: 'alert',
-              createdAt: new Date()
-            });
-            invalidateUserAlertsCache(ctx.from.id);
-            const cp = await getCachedPrice(ctx.session.symbol);
-            const isEn = String(lang).startsWith('en');
-            const conditionLine = ctx.session.alertCondition === '>' ? (isEn ? '⬆️ when above' : '⬆️ выше') : (isEn ? '⬇️ when below' : '⬇️ ниже');
-
-            // ⬇️ жирный тикер, жирная целевая, жирная текущая
-            const msg = isEn
-              ? `✅ Alert created:\n🔔 <b>${ctx.session.symbol}</b>\n${conditionLine} <b>${fmtNum(ctx.session.alertPrice)}</b>\nCurrent: <b>${fmtNum(cp) ?? '—'}</b>`
-              : `✅ Алерт создан:\n🔔 <b>${ctx.session.symbol}</b>\n${conditionLine} <b>${fmtNum(ctx.session.alertPrice)}</b>\nТекущая: <b>${fmtNum(cp) ?? '—'}</b>`;
-
-            await ctx.reply(msg, {
-              ...getMainMenuSync(ctx.from.id, lang),
-              parse_mode: 'HTML',
-              disable_web_page_preview: true
-            });
-          } catch {
-            await ctx.reply('Ошибка при создании алерта');
-          }
-          ctx.session = {};
+          ctx.session.hasSl = false;
+          ctx.session.step = 'alert_note';
+          const isEn = String(lang).startsWith('en');
+          const notePrompt = isEn
+            ? 'Add a note/comment to the alert? (e.g. strong resistance, sell)'
+            : 'Добавить заметку к уведомлению? (например: сильный уровень, продавай)';
+          await ctx.reply(notePrompt, {
+            reply_markup: buildAskNoteKeyboard(lang)
+          });
           return;
         }
         if (text === (String(lang).startsWith('en') ? '🛑 Add SL' : '🛑 Добавить SL')) {
@@ -303,20 +277,114 @@ export function registerTextHandlers(bot) {
           return;
         }
 
+        ctx.session.hasSl = true;
+        ctx.session.slPrice = sl;
+        ctx.session.step = 'alert_note';
+        const lang = await resolveUserLang(ctx.from.id);
+        const isEn = String(lang).startsWith('en');
+        const notePrompt = isEn
+          ? 'Add a note/comment to the alert? (e.g. strong resistance, sell)'
+          : 'Добавить заметку к уведомлению? (например: сильный уровень, продавай)';
+        await ctx.reply(notePrompt, {
+          reply_markup: buildAskNoteKeyboard(lang)
+        });
+        return;
+      }
+
+      if (ctx.session.step === 'alert_note') {
+        const lang = await resolveUserLang(ctx.from.id);
+        const isEn = String(lang).startsWith('en');
+
+        if (text === '↩️ Отмена' || text === '↩️ Cancel') {
+          ctx.session = {};
+          await ctx.reply(isEn ? 'Cancelled ✅' : 'Отмена ✅', getMainMenuSync(ctx.from.id, lang));
+          return;
+        }
+
+        const isSkipNote = text === '⏭️ Skip note' || text === '⏭️ Без заметки' || text === '⏭️ Skip' || text === '⏭️ Пропустить';
+        const trimmedNote = text.trim().slice(0, 300);
+        const alertNote = isSkipNote ? null : (trimmedNote.length ? trimmedNote : null);
+
+        const {alertsCollection} = await import('../db/db.js');
+        const limit = await getUserAlertLimit(ctx.from.id).catch(() => 1000000000);
+        let currentCount = 0;
         try {
-          const groupId = new ObjectId().toString();
-          const beforeInsertCount = await alertsCollection.countDocuments({userId: ctx.from.id}).catch(() => currentCount);
-          if (beforeInsertCount + 2 > limit) {
-            const lang = await resolveUserLang(ctx.from.id);
-            await ctx.reply(String(lang).startsWith('en') ? `Can't create pair (alert + SL). You have ${beforeInsertCount} alerts, limit ${limit}.` : `Нельзя создать связку (уведомление + SL). У тебя сейчас ${beforeInsertCount} алертов, лимит ${limit}. Чтобы увеличить лимит напиши: @pirial_genа`, getMainMenuSync(ctx.from.id, lang));
+          currentCount = await alertsCollection.countDocuments({userId: ctx.from.id});
+        } catch {
+          const currentAlerts = await getUserAlertsCached(ctx.from.id).catch(() => []);
+          currentCount = (currentAlerts?.length || 0);
+        }
+
+        if (!ctx.session.hasSl) {
+          if (currentCount >= limit) {
+            await ctx.reply(isEn ? `You already have ${currentCount} alerts — limit ${limit}. Contact @pirial_gena to increase.` : `У тебя уже ${currentCount} алертов — достигнут лимит ${limit}. Если нужно увеличить лимит, напиши мне: @pirial_genа`, getMainMenuSync(ctx.from.id, lang));
             ctx.session = {};
             return;
           }
 
-          const slDir = ctx.session.alertCondition === '<' ? (await resolveUserLang(ctx.from.id)) === 'en' ? 'lower' : 'ниже' : (await resolveUserLang(ctx.from.id)) === 'en' ? 'higher' : 'выше';
-          const {alertsCollection: ac} = await import('../db/db.js');
-          await ac.insertMany([
-            {
+          try {
+            const {alertsCollection: ac} = await import('../db/db.js');
+            const beforeInsertCount = await ac.countDocuments({userId: ctx.from.id}).catch(() => currentCount);
+            if (beforeInsertCount >= limit) {
+              await ctx.reply(isEn ? `You already have ${beforeInsertCount} alerts — limit ${limit}.` : `У тебя уже ${beforeInsertCount} алертов — достигнут лимит ${limit}. Если нужно увеличить лимит, напиши мне: @pirial_gena`, getMainMenuSync(ctx.from.id, lang));
+              ctx.session = {};
+              return;
+            }
+
+            const alertDoc = {
+              userId: ctx.from.id,
+              symbol: ctx.session.symbol,
+              condition: ctx.session.alertCondition,
+              price: ctx.session.alertPrice,
+              type: 'alert',
+              createdAt: new Date()
+            };
+            if (alertNote) {
+              alertDoc.note = alertNote;
+            }
+
+            await ac.insertOne(alertDoc);
+            invalidateUserAlertsCache(ctx.from.id);
+            const cp = await getCachedPrice(ctx.session.symbol);
+            const conditionLine = ctx.session.alertCondition === '>' ? (isEn ? '⬆️ when above' : '⬆️ выше') : (isEn ? '⬇️ when below' : '⬇️ ниже');
+            const safeNote = alertNote ? alertNote.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') : '';
+            const noteLine = alertNote ? (isEn ? `\n💬 Note: <i>${safeNote}</i>` : `\n💬 Заметка: <i>${safeNote}</i>`) : '';
+
+            const msg = isEn
+              ? `✅ Alert created:\n🔔 <b>${ctx.session.symbol}</b>\n${conditionLine} <b>${fmtNum(ctx.session.alertPrice)}</b>${noteLine}\nCurrent: <b>${fmtNum(cp) ?? '—'}</b>`
+              : `✅ Алерт создан:\n🔔 <b>${ctx.session.symbol}</b>\n${conditionLine} <b>${fmtNum(ctx.session.alertPrice)}</b>${noteLine}\nТекущая: <b>${fmtNum(cp) ?? '—'}</b>`;
+
+            await ctx.reply(msg, {
+              ...getMainMenuSync(ctx.from.id, lang),
+              parse_mode: 'HTML',
+              disable_web_page_preview: true
+            });
+          } catch {
+            await ctx.reply(isEn ? 'Error creating alert' : 'Ошибка при создании алерта');
+          }
+          ctx.session = {};
+          return;
+        }
+
+        if (ctx.session.hasSl) {
+          if (currentCount + 2 > limit) {
+            await ctx.reply(isEn ? `Can't create pair (alert + SL). You have ${currentCount} alerts, limit ${limit}.` : `Нельзя создать связку (уведомление + SL). У тебя сейчас ${currentCount} алертов, лимит ${limit}. Чтобы увеличить лимит напиши: @pirial_genа`, getMainMenuSync(ctx.from.id, lang));
+            ctx.session = {};
+            return;
+          }
+
+          try {
+            const groupId = new ObjectId().toString();
+            const {alertsCollection: ac} = await import('../db/db.js');
+            const beforeInsertCount = await ac.countDocuments({userId: ctx.from.id}).catch(() => currentCount);
+            if (beforeInsertCount + 2 > limit) {
+              await ctx.reply(isEn ? `Can't create pair (alert + SL). You have ${beforeInsertCount} alerts, limit ${limit}.` : `Нельзя создать связку (уведомление + SL). У тебя сейчас ${beforeInsertCount} алертов, лимит ${limit}. Чтобы увеличить лимит напиши: @pirial_genа`, getMainMenuSync(ctx.from.id, lang));
+              ctx.session = {};
+              return;
+            }
+
+            const slDir = ctx.session.alertCondition === '<' ? (isEn ? 'lower' : 'ниже') : (isEn ? 'higher' : 'выше');
+            const alertDoc = {
               userId: ctx.from.id,
               symbol: ctx.session.symbol,
               condition: ctx.session.alertCondition,
@@ -324,44 +392,51 @@ export function registerTextHandlers(bot) {
               type: 'alert',
               groupId,
               createdAt: new Date()
-            },
-            {
+            };
+            if (alertNote) {
+              alertDoc.note = alertNote;
+            }
+
+            const slDoc = {
               userId: ctx.from.id,
               symbol: ctx.session.symbol,
               condition: ctx.session.alertCondition,
-              price: sl,
+              price: ctx.session.slPrice,
               type: 'sl',
               slDir,
               groupId,
               createdAt: new Date()
-            }
-          ]);
-          invalidateUserAlertsCache(ctx.from.id);
-          const cp = await getCachedPrice(ctx.session.symbol);
-          const lang = await resolveUserLang(ctx.from.id);
-          const isEn = String(lang).startsWith('en');
+            };
 
-          const slLine = isEn ? `🛑 SL (${slDir}) <b>${fmtNum(sl)}</b>` : `🛑 SL (${slDir}) <b>${fmtNum(sl)}</b>`;
-          const msg = isEn
-            ? `✅ Pair created:\n🔔 <b>${ctx.session.symbol}</b>\n${ctx.session.alertCondition === '>' ? '⬆️ when above' : '⬇️ when below'} <b>${fmtNum(ctx.session.alertPrice)}</b>\n${slLine}\nCurrent: <b>${fmtNum(cp) ?? '—'}</b>`
-            : `✅ Создана связка:\n🔔 <b>${ctx.session.symbol}</b>\n${ctx.session.alertCondition === '>' ? '⬆️ выше' : '⬇️ ниже'} <b>${fmtNum(ctx.session.alertPrice)}</b>\n${slLine}\nТекущая: <b>${fmtNum(cp) ?? '—'}</b>`;
+            await ac.insertMany([alertDoc, slDoc]);
+            invalidateUserAlertsCache(ctx.from.id);
+            const cp = await getCachedPrice(ctx.session.symbol);
 
-          await ctx.reply(msg, {
-            ...getMainMenuSync(ctx.from.id, lang),
-            parse_mode: 'HTML',
-            disable_web_page_preview: true
-          });
-        } catch (e){
-          console.error('[Ошибка при создании связки]', {
-            message: e?.message,
-            stack: e?.stack,
-            response: e?.response?.data,
-            status: e?.response?.status,
-          })
-          await ctx.reply('Ошибка при создании связки');
+            const slLine = `🛑 SL (${slDir}) <b>${fmtNum(ctx.session.slPrice)}</b>`;
+            const safeNote = alertNote ? alertNote.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') : '';
+            const noteLine = alertNote ? (isEn ? `\n💬 Note: <i>${safeNote}</i>` : `\n💬 Заметка: <i>${safeNote}</i>`) : '';
+
+            const msg = isEn
+              ? `✅ Pair created:\n🔔 <b>${ctx.session.symbol}</b>\n${ctx.session.alertCondition === '>' ? '⬆️ when above' : '⬇️ when below'} <b>${fmtNum(ctx.session.alertPrice)}</b>\n${slLine}${noteLine}\nCurrent: <b>${fmtNum(cp) ?? '—'}</b>`
+              : `✅ Создана связка:\n🔔 <b>${ctx.session.symbol}</b>\n${ctx.session.alertCondition === '>' ? '⬆️ выше' : '⬇️ ниже'} <b>${fmtNum(ctx.session.alertPrice)}</b>\n${slLine}${noteLine}\nТекущая: <b>${fmtNum(cp) ?? '—'}</b>`;
+
+            await ctx.reply(msg, {
+              ...getMainMenuSync(ctx.from.id, lang),
+              parse_mode: 'HTML',
+              disable_web_page_preview: true
+            });
+          } catch (e) {
+            console.error('[Ошибка при создании связки]', {
+              message: e?.message,
+              stack: e?.stack,
+              response: e?.response?.data,
+              status: e?.response?.status,
+            });
+            await ctx.reply(isEn ? 'Error creating pair' : 'Ошибка при создании связки');
+          }
+          ctx.session = {};
+          return;
         }
-        ctx.session = {};
-        return;
       }
 
       if (ctx.session.step === 'old_alerts_select_days') {

@@ -227,6 +227,14 @@ export function buildAskSlKeyboard(lang) {
   };
 }
 
+export function buildAskNoteKeyboard(lang) {
+  const isEn = String(lang).startsWith('en');
+  return {
+    keyboard: [[{text: isEn ? '⏭️ Skip note' : '⏭️ Без заметки'}], [buildCancelButton(lang)]],
+    resize_keyboard: true
+  };
+}
+
 export function startHeartbeat(intervalMs = 60_000) {
   try {
     setLastHeartbeat(new Date().toISOString());

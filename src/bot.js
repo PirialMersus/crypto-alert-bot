@@ -242,8 +242,13 @@ bot.hears(['📋 Мои уведомления', '📋 My alerts'], async (ctx) 
     const lang = await resolveUserLang(ctx.from.id);
     const {pages} = await renderAlertsList(ctx.from.id, {fast: false, lang});
     const first = pages[0];
-    await ctx.reply(mdBoldToHtml(first.text), {parse_mode: 'Markdown', reply_markup: {inline_keyboard: first.buttons}});
-  } catch {
+    const inlineKeyboard = Array.isArray(first?.buttons) && first.buttons.length && !Array.isArray(first.buttons[0])
+      ? [first.buttons]
+      : (first?.buttons || []);
+    const replyMarkup = inlineKeyboard.length ? { inline_keyboard: inlineKeyboard } : undefined;
+    await ctx.reply(mdBoldToHtml(first.text), { parse_mode: 'Markdown', reply_markup: replyMarkup });
+  } catch (error) {
+    console.error('[bot.hears alerts error]', error);
     const lang = await resolveUserLang(ctx.from.id);
     await ctx.reply(String(lang).startsWith('en') ? 'Error fetching alerts.' : 'Ошибка при получении алертов.');
   }

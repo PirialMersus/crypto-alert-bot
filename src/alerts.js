@@ -47,6 +47,7 @@ function t(lang, key, ...vars) {
       price_now: 'Current price',
       condition_above_short: 'above',
       condition_below_short: 'below',
+      note_label: '💬 Note',
       delete_all_old: '🗑️ Delete all old alerts'
     },
     ru: {
@@ -86,6 +87,7 @@ function t(lang, key, ...vars) {
       price_now: 'Цена сейчас',
       condition_above_short: 'выше',
       condition_below_short: 'ниже',
+      note_label: '💬 Заметка',
       delete_all_old: '🗑️ Удалить все старые алерты'
     }
   };
@@ -113,10 +115,12 @@ ${t(lang, 'from_last_view')}: ${formatChangeWithIcons(((cur - last)/last)*100)}`
   }
   const curStr = fmtNum(cur);
   const priceStr = fmtNum(a.price);
+  const cleanNote = a.note ? String(a.note).replace(/[*_`\[\]]/g, '') : '';
+  const noteText = cleanNote ? `\n${t(lang, 'note_label')}: _${cleanNote}_` : '';
   return `${title}
 ${t(lang, 'type_label')}: ${typeLabel}
 ${t(lang, 'condition_label')}: ${conditionStr} *${priceStr}*
-${t(lang, 'current_label')}: *${curStr}*${percent}${changeText}
+${t(lang, 'current_label')}: *${curStr}*${percent}${changeText}${noteText}
 
 `;
 }
@@ -149,7 +153,7 @@ export async function renderAlertsList(userId, options = { fast: false, lang: 'r
     return {
       pages: [{
         text: t(lang, 'no_active_alerts'),
-        buttons: [{ text: t(lang, 'alerts_history'), callback_data: 'alerts_history' }]
+        buttons: [[{ text: t(lang, 'alerts_history'), callback_data: 'alerts_history' }]]
       }],
       pageCount: 1
     };
@@ -338,13 +342,16 @@ export async function renderOldAlertsList(userId, opts = { days: 30, symbol: nul
 ${t(lang, 'delete_reason')}: ${d.deleteReason}` : '';
       const firedInfo = d.firedPrice ? `
 ${t(lang, 'fired_price')}: *${fmtNum(d.firedPrice)}*` : '';
+      const cleanNote = d.note ? String(d.note).replace(/[*_`\[\]]/g, '') : '';
+      const noteStr = cleanNote ? `
+${t(lang, 'note_label')}: _${cleanNote}_` : '';
       const timeLabel = t(lang, 'time_label');
       const statusLabel = t(lang, 'status_label');
       const whenStr = when ? new Date(when).toLocaleString() : '';
       const txt = `*${idx+1}. ${symbol}* — ${byType}
 ${t(lang, 'condition_label')}: ${d.condition === '>' ? t(lang, 'condition_above') : t(lang, 'condition_below')} *${priceStr}*
 ${statusLabel}: ${status}
-${timeLabel}: ${whenStr}${firedInfo}${reason}
+${timeLabel}: ${whenStr}${firedInfo}${reason}${noteStr}
 
 `;
       return { text: txt, id: d._id?.toString?.() || `arch_${idx}` };
@@ -439,10 +446,12 @@ export function startAlertsChecker(bot) {
           const header = isSL ? t(lang, 'sl_fired_header') : t(lang, 'alert_fired_header');
           const coinLabel = t(lang, 'coin_label');
           const priceNow = t(lang, 'price_now');
+          const cleanNote = a.note ? String(a.note).replace(/[*_`\[\]]/g, '') : '';
+          const noteLine = cleanNote ? `\n${t(lang, 'note_label')}: _${cleanNote}_` : '';
           const text = `${header}
 ${coinLabel}: *${a.symbol}*
 ${priceNow}: *${fmtNum(cur)}*
-${t(lang, 'condition_label')}: ${a.condition === '>' ? t(lang, 'condition_above') : t(lang, 'condition_below')} *${fmtNum(a.price)}*`;
+${t(lang, 'condition_label')}: ${a.condition === '>' ? t(lang, 'condition_above') : t(lang, 'condition_below')} *${fmtNum(a.price)}*${noteLine}`;
           try {
             await bot.telegram.sendMessage(a.userId, text, { parse_mode: 'Markdown' });
             try {
