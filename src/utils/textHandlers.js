@@ -54,12 +54,10 @@ export function registerTextHandlers(bot) {
           hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
         });
         timeLine = isEn
-          ? `\n\nSnapshot time: <b>${asOf} (Europe/Kyiv)</b>. Updates in 15 minutes`
-          : `\n\nВремя снимка: <b>${asOf} (Europe/Kyiv)</b>. Обновится через 15 минут`;
+          ? `\n\nSnapshot time: <b>${asOf} (Europe/Kyiv)</b>`
+          : `\n\nВремя снимка: <b>${asOf} (Europe/Kyiv)</b>`;
       } else {
-        timeLine = isEn
-          ? `\n\nUpdates in 15 minutes`
-          : `\n\nОбновится через 15 минут`;
+        timeLine = '';
       }
 
       const menu = getMainMenuSync(ctx.from.id, lang);
