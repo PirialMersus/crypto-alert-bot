@@ -870,7 +870,8 @@ export async function buildMorningReportParts(
   if (snapshots.BTC) plan.push(...planLines('BTC', scoreBTC, oiBTC, snapshots.BTC));
   if (snapshots.ETH) plan.push(...planLines('ETH', scoreETH, oiETH, snapshots.ETH));
 
-  const footerHtml = `\n📊 ${T.asof}: ${B(`${asOf}${tzSuffix}`)}`;
+  const asOfDate = String(asOf).split(',')[0].trim();
+  const footerHtml = `\n📊 ${T.asof}: ${B(asOfDate)}`;
 
   const headHtml = head.join('\n');
   const helpHtml = help.join('\n');
@@ -950,7 +951,8 @@ function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoch=null,
   const when = formatKyiv(tsEpoch, tsIsoKyiv);
   const asOf = isEn ? when.en : when.ru;
   const tzSuffix = ' (Europe/Kyiv)';
-  const footerHtml = `\n📊 ${T.asof}: ${B(`${asOf}${tzSuffix}`)}`;
+  const asOfDate = String(asOf).split(',')[0].trim();
+  const footerHtml = `\n📊 ${T.asof}: ${B(asOfDate)}`;
 
   const lines = [];
   lines.push(`📌 ${BU(T.short)}`);
