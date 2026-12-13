@@ -37,6 +37,10 @@ export async function pingHealthchecksOnce() {
       https.get('https://family-bot-jgo8.onrender.com/').on('error', () => {});
     } catch {}
 
+    try {
+      https.get('https://route-bot-5xap.onrender.com/health').on('error', () => {});
+    } catch {}
+
     return true;
   } catch (e) {
     console.warn('[healthchecks] ping failed', e?.message || e);
