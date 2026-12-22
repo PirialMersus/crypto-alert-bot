@@ -1,7 +1,7 @@
 // src/utils/marketMonitor.js
 import { resolveUserLang } from '../cache.js';
 import { usersCollection, client } from '../db/db.js';
-import { MARKET_BATCH_SIZE, MARKET_BATCH_PAUSE_MS } from '../constants.js';
+import { KYIV_TZ, MARKET_BATCH_SIZE, MARKET_BATCH_PAUSE_MS } from '../constants.js';
 import { buildPorNetflowsBlock } from '../porNetflows.js';
 
 const SNAPSHOT_CACHE_MS = Number(process.env.SNAPSHOT_CACHE_MS ?? 60_000);
@@ -184,20 +184,44 @@ function renderLsBlock(ls, isEn, label){
   return `${esc(lbl)}:\n• ${L} ${B(`${ls.longPct}%`)} | ${S} ${B(`${ls.shortPct}%`)}\n${bar}`;
 }
 
+const reportTimeOptions = {
+  timeZone: KYIV_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+};
+const ruReportTime = new Intl.DateTimeFormat('ru-RU', reportTimeOptions);
+const enReportTime = new Intl.DateTimeFormat('en-GB', reportTimeOptions);
+const snapshotIntervalMinutes = 55;
+
 export function formatKyiv(tsEpoch, tsIso) {
-  try {
-    const d = Number.isFinite(Number(tsEpoch)) && Number(tsEpoch) > 0
-      ? new Date(Number(tsEpoch))
-      : (tsIso ? new Date(tsIso) : new Date());
-    const ru = new Intl.DateTimeFormat('ru-RU',{ timeZone:'Europe/Kyiv', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' }).format(d);
-    const en = new Intl.DateTimeFormat('en-GB',{ timeZone:'Europe/Kyiv', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' }).format(d);
-    return { ru, en };
-  } catch {
-    const now = new Date();
-    const ru = new Intl.DateTimeFormat('ru-RU',{ timeZone:'Europe/Kyiv', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' }).format(now);
-    const en = new Intl.DateTimeFormat('en-GB',{ timeZone:'Europe/Kyiv', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' }).format(now);
-    return { ru, en };
+  const epoch = Number(tsEpoch);
+  const saved = typeof tsIso === 'string' ? tsIso.trim() : '';
+  let date = epoch > 0 ? new Date(epoch) : null;
+  if (!Number.isFinite(date?.getTime()) && /T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(saved)) {
+    date = new Date(saved);
   }
+  if (Number.isFinite(date?.getTime())) {
+    return { ru: ruReportTime.format(date), en: enReportTime.format(date) };
+  }
+
+  const local = /^(\d{2})\.(\d{2})\.(\d{4}),?\s+(\d{2}:\d{2})$/.exec(saved);
+  if (local) {
+    const [, day, month, year, time] = local;
+    const stamp = `${year}-${month}-${day}T${time}`;
+    const check = new Date(`${stamp}:00Z`);
+    if (Number.isFinite(check.getTime()) && check.toISOString().startsWith(stamp)) {
+      return { ru: `${day}.${month}.${year}, ${time}`, en: `${day}/${month}/${year}, ${time}` };
+    }
+  }
+  return { ru: '—', en: '—' };
+}
+
+function buildSnapshotFooter(isEn, tsEpoch, tsIsoKyiv) {
+  const when = formatKyiv(tsEpoch, tsIsoKyiv);
+  const value = isEn ? when.en : when.ru;
+  const zone = value === '—' ? '' : (isEn ? ' Kyiv time' : ' по Киеву');
+  const note = isEn ? `data is updated every ${snapshotIntervalMinutes} minutes`
+    : `данные обновляются каждые ${snapshotIntervalMinutes} минут`;
+  return `\n📊 ${isEn ? 'As of' : 'Данные на'}: ${B(value + zone)} (${note})`;
 }
 
 function conciseRsiAdvice(v,isEn){
@@ -464,7 +488,6 @@ export async function buildMorningReportParts(
   const T = isEn
     ? {
       report: 'REPORT',
-      asof: 'As of',
       price: 'Price *¹',
       dom: 'BTC Dominance *²',
       fgi: 'Fear & Greed *³',
@@ -478,12 +501,10 @@ export async function buildMorningReportParts(
       funding: 'Funding (avg) *¹¹',
       risks: 'Risk *¹²',
       plan: 'Action plan',
-      over24h: 'over 24h',
-      updatesNote: 'updates every 15 min'
+      over24h: 'over 24h'
     }
     : {
       report: 'ОТЧЕТ',
-      asof: 'Данные на',
       price: 'Цена *¹',
       dom: 'Доминация BTC *²',
       fgi: 'Индекс страха и жадности *³',
@@ -497,13 +518,9 @@ export async function buildMorningReportParts(
       funding: 'Фандинг (ср.) *¹¹',
       risks: 'Риск *¹²',
       plan: 'План действий',
-      over24h: 'за 24 часа',
-      updatesNote: 'обновляются каждые 15 мин'
+      over24h: 'за 24 часа'
     };
 
-  const when = formatKyiv(tsEpoch, tsIsoKyiv);
-  const asOf = isEn ? when.en : when.ru;
-  const tzSuffix = ' (Europe/Kyiv)';
 
   const scoreBTC = computeRiskV2(snapshots.BTC || {}, { ...extras, snapshots }, 'BTC');
   const scoreETH = computeRiskV2(snapshots.ETH || {}, { ...extras, snapshots }, 'ETH');
@@ -870,8 +887,7 @@ export async function buildMorningReportParts(
   if (snapshots.BTC) plan.push(...planLines('BTC', scoreBTC, oiBTC, snapshots.BTC));
   if (snapshots.ETH) plan.push(...planLines('ETH', scoreETH, oiETH, snapshots.ETH));
 
-  const asOfDate = String(asOf).split(',')[0].trim();
-  const footerHtml = `\n📊 ${T.asof}: ${B(asOfDate)}`;
+  const footerHtml = buildSnapshotFooter(isEn, tsEpoch, tsIsoKyiv);
 
   const headHtml = head.join('\n');
   const helpHtml = help.join('\n');
@@ -882,7 +898,7 @@ export async function buildMorningReportParts(
 
 
 
-function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoch=null, extras={}){
+export function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoch=null, extras={}){
   const isEn = String(lang).toLowerCase().startsWith('en');
   const T = isEn ? {
     short:'SHORT REPORT',
@@ -893,9 +909,7 @@ function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoch=null,
     total:'Total',
     rsi:'RSI (BTC)',
     dom:'BTC.D',
-    ratio:'BTC/ETH',
-    asof:'As of',
-    updatesNote:'updates every 15 min'
+    ratio:'BTC/ETH'
   } : {
     short:'КРАТКИЙ ОТЧЕТ',
     market:'Рынок',
@@ -905,9 +919,7 @@ function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoch=null,
     total:'Total',
     rsi:'RSI (BTC)',
     dom:'BTC.D',
-    ratio:'BTC/ETH',
-    asof:'Данные на',
-    updatesNote:'обновляются каждые 15 мин'
+    ratio:'BTC/ETH'
   };
 
   const btc = snapshots.BTC || {};
@@ -948,11 +960,7 @@ function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoch=null,
   const ratioFmt = (v) => Number.isFinite(v) ? v.toFixed(4) : '—';
   const circ = (v) => circleByDelta(Number(v));
 
-  const when = formatKyiv(tsEpoch, tsIsoKyiv);
-  const asOf = isEn ? when.en : when.ru;
-  const tzSuffix = ' (Europe/Kyiv)';
-  const asOfDate = String(asOf).split(',')[0].trim();
-  const footerHtml = `\n📊 ${T.asof}: ${B(asOfDate)}`;
+  const footerHtml = buildSnapshotFooter(isEn, tsEpoch, tsIsoKyiv);
 
   const lines = [];
   lines.push(`📌 ${BU(T.short)}`);

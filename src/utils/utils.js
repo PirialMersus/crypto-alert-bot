@@ -11,7 +11,7 @@ import {
 } from "../constants.js";
 import {
   broadcastMarketSnapshot,
-  buildMorningReportHtml, buildMorningReportParts,
+  buildMorningReportHtml, buildMorningReportParts, buildShortReportParts,
   getMarketSnapshot,
   sendMarketReportToUser
 } from "./marketMonitor.js";
@@ -136,8 +136,7 @@ export async function handleMarketSnapshotRequest(ctx) {
     } catch {
     }
     try {
-      const dateStr = new Date().toLocaleDateString('sv-SE', {timeZone: KYIV_TZ});
-      const res = await sendMarketReportToUser(bot, ctx.from.id, dateStr).catch(() => null);
+      const res = await sendMarketReportToUser(bot, ctx.from.id).catch(() => null);
       if (res?.ok) {
         return;
       }
@@ -146,7 +145,7 @@ export async function handleMarketSnapshotRequest(ctx) {
         await ctx.reply(isEn ? '⚠️ Не удалось собрать данные.' : '⚠️ Не удалось собрать данные.');
         return;
       }
-      const html = await buildMorningReportHtml(snap.snapshots, pref);
+      const html = await buildMorningReportHtml(snap.snapshots, pref, snap.atIsoKyiv, snap.fetchedAt);
       await ctx.reply(html, {parse_mode: 'HTML'});
     } catch (e) {
       try {
