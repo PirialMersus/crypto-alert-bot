@@ -33,7 +33,7 @@ export function createCollectorRouter({ secret, mode = 'test', getCollection, no
       const collection = getCollection('history');
       if (!collection) return res.status(503).json({ ok: false, error: 'db_unavailable' });
       const docs = await collection.find({ at: { $gte: now() - 48 * HOUR } }, { projection: { at: 1, snapshots: 1, spx: 1, btcDominancePct: 1, totals: 1, oiCvd: 1 } }).sort({ at: -1 }).limit(100).toArray();
-      res.json({ ok: true, docs });
+      res.json({ ok: true, mode, docs });
     } catch {
       res.status(503).json({ ok: false, error: 'db_unavailable' });
     }
@@ -50,7 +50,7 @@ export function createCollectorRouter({ secret, mode = 'test', getCollection, no
       !(input.totals.total >= input.totals.total2 && input.totals.total2 >= input.totals.total3)) {
       return res.status(400).json({ ok: false, error: 'invalid_snapshot' });
     }
-    const id = 'dot:' + Math.floor(at / SLOT);
+    const id = mode === 'test' ? 'dot-test:' + at : 'dot:' + Math.floor(at / SLOT);
     const doc = Object.fromEntries(KEYS.filter(k => Object.hasOwn(input, k)).map(k => [k, input[k]]));
     doc._id = id;
     doc.at = at;
