@@ -3,7 +3,8 @@ import express from 'express';
 import axios from 'axios';
 import { KYIV_TZ } from './constants.js';
 import { fetchQuoteFromAny } from './daily.js';
-import { dailyMotivationCollection } from './db/db.js';
+import { dailyMotivationCollection, client, isDbConnected } from './db/db.js';
+import { createCollectorRouter } from './collectorIngest.js';
 
 async function loadLlamaCexDataset(slug) {
   const trimmed = String(slug || '').trim().toLowerCase();
@@ -52,6 +53,12 @@ async function loadLlamaCexDataset(slug) {
 
 export function createServer() {
   const app = express();
+
+  app.use('/internal/collector', createCollectorRouter({
+    secret: process.env.COLLECTOR_INGEST_TOKEN,
+    mode: process.env.COLLECTOR_INGEST_MODE || 'test',
+    getCollection: mode => isDbConnected() ? client.db('crypto_alert_dev').collection(mode === 'test' ? 'marketSnapshots_dot_test' : 'marketSnapshots') : null
+  }));
 
   app.get('/', (_req, res) => {
     res.send('Бот работает!');
