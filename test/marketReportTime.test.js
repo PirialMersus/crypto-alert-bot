@@ -34,7 +34,7 @@ test('missing or invalid timestamps are not reported as the current time', () =>
 });
 
 test('the Telegram short-report button and callback both return the stored snapshot time', async t => {
-  const snapshot = { at, snapshots: { BTC: { price: 100 } }, gemini: {} };
+  const snapshot = { _id:'dot:time', at, snapshots: { BTC: { price: 100 } }, gemini: {} };
   const cursor = {
     sort() { return this; },
     limit() { return this; },
@@ -53,7 +53,7 @@ test('the Telegram short-report button and callback both return the stored snaps
   await bot.handleUpdate({ update_id: 1, message });
   await bot.handleUpdate({
     update_id: 2,
-    callback_query: { id: 'click', chat_instance: '1', from, message, data: 'market_short' }
+    callback_query: { id: 'click', chat_instance: '1', from, message, data: 'market_short|sdot:time' }
   });
   assert.deepEqual(reports.map(([method]) => method), ['sendMessage', 'editMessageText']);
   for (const [, text] of reports) {

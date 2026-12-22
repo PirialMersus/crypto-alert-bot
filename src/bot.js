@@ -30,7 +30,8 @@ import {
 } from './utils/utils.js';
 import {ENTRIES_PER_PAGE, KYIV_TZ} from './constants.js';
 
-import {getMarketSnapshot, sendShortReportToUser} from './utils/marketMonitor.js';
+import { parseAction,gone,freshness } from './utils/reportSnapshot.js';
+import {formatKyiv,getMarketSnapshot, sendShortReportToUser} from './utils/marketMonitor.js';
 import {registerTextHandlers} from "./utils/textHandlers.js";
 import {getOrCreateSurprise} from "./surpriseService.js";
 
@@ -42,6 +43,10 @@ if (!BOT_TOKEN) throw new Error('BOT_TOKEN не задан в окружении
 export const bot = new Telegraf(BOT_TOKEN);
 
 bot.command('oleg', async (ctx) => {
+  if (process.env.COLLECTOR_LOCAL_WATCHER !== '1') {
+    const en=String(await resolveUserLang(ctx.from.id).catch(()=>'ru')).startsWith('en');
+    return ctx.reply(en?'Collection runs in the cloud every 55 minutes. Open a report from the menu.':'Сбор идёт в облаке каждые 55 минут. Отчёт можно открыть в меню.');
+  }
   try {
     const collName = process.env.WATCH_FLAG_COLL || 'flags';
     const flagId = process.env.WATCH_FLAG_ID || 'collector_win';
@@ -279,7 +284,8 @@ bot.hears(['📈 Краткий отчёт', '📈 Short market report'], async 
   } catch {
   }
   try {
-    await sendShortReportToUser(bot, ctx.from.id);
+    const result = await sendShortReportToUser(bot,ctx.from.id);
+    if (!result?.ok) { const en=String(await resolveUserLang(ctx.from.id)).startsWith('en'); await ctx.reply(en?'No market snapshot yet. Try again later.':'Снимка рынка пока нет. Попробуй позже.'); }
   } catch (e) {
     try {
       await ctx.reply('⚠️ Не удалось сформировать краткий отчёт.');
@@ -323,10 +329,13 @@ bot.hears(['🔎 Поиск старых алертов', '🔎 Search old alert
 
 bot.on('callback_query', async (ctx) => {
   try {
-    const data = ctx.callbackQuery?.data;
+    const raw = ctx.callbackQuery?.data;
+    const report = parseAction(raw);
+    const data = report?.action || raw;
     if (!data) return ctx.answerCbQuery();
 
     const lang = await resolveUserLang(ctx.from.id);
+    if (report && !report.key) return ctx.answerCbQuery(gone(String(lang).startsWith('en')),{show_alert:true});
     if (data === 'alerts_history') {
       const lang2 = await resolveUserLang(ctx.from.id);
       const isEn = String(lang2).startsWith('en');
@@ -358,9 +367,9 @@ bot.on('callback_query', async (ctx) => {
       try {
         stopTypingFn = startTyping(ctx);
 
-        const snap = await getMarketSnapshot(['BTC', 'ETH', 'PAXG']).catch(() => null);
+        const snap = await getMarketSnapshot(['BTC', 'ETH', 'PAXG'],report.key).catch(() => null);
         if (!snap?.ok) {
-          await ctx.answerCbQuery(isEn ? 'Error' : 'Ошибка');
+          await ctx.answerCbQuery(gone(isEn),{show_alert:true});
           return;
         }
 
@@ -391,21 +400,12 @@ bot.on('callback_query', async (ctx) => {
         }
 
         if (!answer) {
-          answer = isEn
-            ? 'AI recommendations are being prepared or temporarily unavailable.'
-            : 'Рекомендации ИИ готовятся или временно недоступны.';
+          await ctx.answerCbQuery(isEn?'No AI analysis for this snapshot.':'Для этого снимка нет анализа ИИ.',{show_alert:true});
+          return;
         }
-
-        if (!generatedTimeStr) {
-          const when = formatKyiv(snap.fetchedAt ?? null, snap.atIsoKyiv || '');
-          generatedTimeStr = isEn ? when.en : when.ru;
-        }
-
-        const tail = isEn
-          ? `\n\n🧠 AI market analysis\nGenerated at: **${generatedTimeStr}** (Europe/Kyiv)`
-          : `\n\n🧠 Ответ ИИ по рынку\nСгенерировано: **${generatedTimeStr}** (Europe/Kyiv)`;
-
-        answer += tail;
+        const when = formatKyiv(snap.fetchedAt,snap.atIsoKyiv);
+        answer += '\n\n'+(isEn?'Snapshot: ':'Снимок: ')+(isEn?when.en:when.ru)+' (Kyiv) · '+freshness(snap.fetchedAt,isEn);
+        if (generatedTimeStr) answer += '\n'+(isEn?'Analysis generated: ':'Анализ подготовлен: ')+generatedTimeStr+' (Kyiv)';
 
         const chunks = splitMessage(answer, 3500);
         for (let i = 0; i < chunks.length; i++) {
@@ -427,7 +427,7 @@ bot.on('callback_query', async (ctx) => {
 
     if (data === 'market_short') {
       try {
-        await editReportMessageToShort(ctx);
+        await editReportMessageToShort(ctx,report.key);
       } catch {
         try {
           await ctx.answerCbQuery('Ошибка');
@@ -439,7 +439,7 @@ bot.on('callback_query', async (ctx) => {
 
     if (data === 'market_full') {
       try {
-        await editReportMessageToFull(ctx);
+        await editReportMessageToFull(ctx,report.key);
       } catch {
         try {
           await ctx.answerCbQuery('Ошибка');
@@ -452,8 +452,7 @@ bot.on('callback_query', async (ctx) => {
     if (data === 'market_help') {
       const mm = await import('./utils/marketMonitor.js');
       try {
-        await mm.editReportMessageWithHelp(ctx);
-        await ctx.answerCbQuery();
+        await mm.editReportMessageWithHelp(ctx,report.key);
       } catch {
         try {
           await ctx.answerCbQuery('Ошибка');

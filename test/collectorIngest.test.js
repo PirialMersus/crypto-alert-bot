@@ -32,3 +32,14 @@ test('live mode must be explicitly enabled',()=>withRouter({mode:'live'},async({
 test('history access is protected but available for authenticated client',()=>withRouter({},async({url,calls})=>{assert.equal((await fetch(url+'/history')).status,401);const r=await fetch(url+'/history',{headers:{authorization:'Bearer '+secret}});assert.equal(r.status,200);assert.deepEqual((await r.json()).docs,[{at:now}]);assert.deepEqual(calls,['history'])}));
 
 test('test snapshots within the same slot stay distinct',()=>withRouter({},async({send,saved})=>{const a=await send(snapshot);const b=await send({...snapshot,at:now-1000});assert.equal(a.status,201);assert.equal(b.status,201);assert.equal(saved.size,2)}));
+
+test('v2 persists explicit pp and relative units, allows missing dominance, and rejects malformed windows/leader rows',()=>withRouter({},async({send,saved})=>{
+ const end=Math.floor(now/300000)*300000,window={windowStart:end-1800000,windowEnd:end}
+ const v2={...snapshot,meta:{schemaVersion:2},btcDominancePct:52,btcDominanceDeltaPp:2,btcDominanceDeltaRelativePct:4,oiCvd:{BTC:{...window,oiChangePct:0,cvd:0},ETH:{...window,oiChangePct:0,cvd:0}},
+ capTop:{scanned:2,complete:1,skipped:1,absTop10:[{...window,sym:'BTC',oiPct:0,cvdUsd:0,price:100}]}}
+ assert.equal((await send(v2)).status,201)
+ const stored=[...saved.values()][0];assert.equal(stored.btcDominanceDeltaPp,2);assert.equal(stored.btcDominanceDeltaRelativePct,4)
+ assert.equal(stored.expireAt.getTime()-now,48*3600000)
+ assert.equal((await send({...v2,btcDominancePct:null,btcDominanceDeltaPp:null,btcDominanceDeltaRelativePct:null})).status,200)
+ for(const patch of [{spx:{src:'SPY',price:500,pct:0}},{capTop:{...v2.capTop,complete:2}},{btcDominancePct:null},{oiCvd:{...v2.oiCvd,BTC:{...v2.oiCvd.BTC,windowStart:end-1500000}}}])assert.equal((await send({...v2,...patch})).status,400)
+}))

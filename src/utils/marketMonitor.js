@@ -1,4 +1,5 @@
 // src/utils/marketMonitor.js
+import { keyFor, filterFor, reportKeys, gone, freshness } from './reportSnapshot.js';
 import { resolveUserLang } from '../cache.js';
 import { usersCollection, client } from '../db/db.js';
 import { KYIV_TZ, MARKET_BATCH_SIZE, MARKET_BATCH_PAUSE_MS } from '../constants.js';
@@ -10,8 +11,8 @@ const _snapCache = new Map();
 const esc = (s) => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 const B = (s) => `<b>${esc(s)}</b>`;
 const BU = (s) => `<b><u>${esc(s)}</u></b>`;
-const nearZero = (v) => Number.isFinite(v) && Math.abs(v) < 1e-8;
-const isNum = (v) => Number.isFinite(Number(v));
+const isNum = Number.isFinite;
+const n = v => isNum(v) ? v : NaN;
 
 function humanFmt(n) {
   if (!Number.isFinite(n)) return '—';
@@ -127,6 +128,7 @@ function computeRiskV2(symSnap, extras, symbol){
   const oi = symbol==='BTC' ? extras?.oiCvdBTC : extras?.oiCvdETH;
   const oiRisk = oi ? riskFromOiCvd(oi.verdictEmoji) : 0.35;
   const fgi = Number.isFinite(extras?.fgiNow) ? extras.fgiNow : (Number.isFinite(extras?.snapshots?.BTC?.fgiValue)?extras.snapshots.BTC.fgiValue:null);
+  if (![symSnap?.pct24,symSnap?.fundingNow,symSnap?.longShort?.longPct,oi?.oiChangePct,oi?.cvd,fgi,extras?.totals?.d1,extras?.totals?.d2,extras?.totals?.d3].every(isNum)) return null;
   const fgiRisk = riskFromFgi(fgi);
   const breadthRisk = riskFromBreadth(extras?.totals || null);
   const spxRisk = riskFromSpx(extras?.spx?.pct);
@@ -245,9 +247,9 @@ function conciseFundingAdvice(f,isEn){
 }
 
 function flowsHeaderLine(sym, isEn){
-  const now = Number(sym?.netFlowsUSDNow);
-  const prev = Number(sym?.netFlowsUSDPrev);
-  const diff = Number(sym?.netFlowsUSDDiff);
+  const now = n(sym?.netFlowsUSDNow);
+  const prev = n(sym?.netFlowsUSDPrev);
+  const diff = n(sym?.netFlowsUSDDiff);
   if (!Number.isFinite(now) && !Number.isFinite(prev)) return '—';
   const abbrVal = Number.isFinite(now) ? `${now>=0?'+':'−'}${abbrevWithUnit(Math.abs(now), isEn)}` : '';
   const abbr = abbrVal ? B(abbrVal) : '—';
@@ -272,50 +274,7 @@ function pickSubsetBySymbols(snapshots, symbols){
   return out;
 }
 
-async function findClosestWith(db, collection, target, hasValue, windowMs=48*3600*1000){
-  const minTs = target - windowMs;
-  const maxTs = target + windowMs;
-  const q = { at: { $gte: minTs, $lte: maxTs } };
-  const proj = { at:1, snapshots:1, btcDominancePct:1, spx:1, totals:1, oiCvd:1 };
-  const cur = db.collection(collection).find(q, { projection: proj }).sort({ at: 1 }).limit(1000);
-  let best=null, bestDist=Infinity;
-  while (await cur.hasNext()) {
-    const d = await cur.next();
-    if (hasValue(d)) {
-      const dist = Math.abs(Number(d.at) - target);
-      if (dist < bestDist) {
-        best = d;
-        bestDist = dist;
-      }
-    }
-  }
-  if (best) return best;
-  const cur2 = db.collection(collection).find({}, { projection: proj }).sort({ at: -1 }).limit(500);
-  best=null;
-  bestDist=Infinity;
-  while (await cur2.hasNext()) {
-    const d = await cur2.next();
-    if (hasValue(d)) {
-      const dist = Math.abs(Number(d.at) - target);
-      if (dist < bestDist) {
-        best = d;
-        bestDist = dist;
-      }
-    }
-  }
-  return best;
-}
-
-async function findLatestDocWith(db, collection, hasValue){
-  const cur = db.collection(collection).find({}, { projection: { at:1, snapshots:1, btcDominancePct:1, spx:1, totals:1, oiCvd:1 } }).sort({ at: -1 }).limit(500);
-  while (await cur.hasNext()) {
-    const d = await cur.next();
-    if (hasValue(d)) return d;
-  }
-  return null;
-}
-
-export async function getMarketSnapshot(symbols=['BTC','ETH','PAXG']){
+export async function getMarketSnapshot(symbols=['BTC','ETH','PAXG'], key=null){
   const dbName = process.env.DB_NAME || 'crypto_alert_dev';
   const collection = process.env.COLLECTION || 'marketSnapshots';
   const db = client.db(dbName);
@@ -323,16 +282,18 @@ export async function getMarketSnapshot(symbols=['BTC','ETH','PAXG']){
   const cacheKey = symbols.slice().sort().join(',');
   const now = Date.now();
   const hit = _snapCache.get(cacheKey);
-  if (hit && now - hit.ts < SNAPSHOT_CACHE_MS) return hit.data;
+  if (key === null && hit && now - hit.ts < SNAPSHOT_CACHE_MS) return hit.data;
 
+  const filter = key === null ? {} : filterFor(key);
+  if (!filter) return {ok:false,reason:'invalid_snapshot_key'};
   const freshest = await db.collection(collection).find(
-    {},
+    filter,
     {
       projection: {
         snapshots: 1,
         at: 1,
         atIsoKyiv: 1,
-        btcDominancePct: 1,
+        btcDominancePct:1, btcDominanceDeltaRelativePct:1, btcDominanceDeltaPp:1, meta:1,
         spx: 1,
         totals: 1,
         oiCvd: 1,
@@ -350,110 +311,46 @@ export async function getMarketSnapshot(symbols=['BTC','ETH','PAXG']){
   }
   if (!freshest || !freshest.snapshots) {
     const miss = { ok:false, reason:'no_snapshot' };
-    _snapCache.set(cacheKey, { ts: now, data: miss });
+    if (key === null) _snapCache.set(cacheKey, { ts: now, data: miss });
     return miss;
   }
 
-  let geminiFinal = freshest.gemini || null;
-
-  if (!geminiFinal) {
-    const coll = db.collection(collection);
-
-    const prevDocs = await coll.find(
-      { at: { $lt: freshest.at }, gemini: { $exists: true, $ne: null } },
-      { projection: { at: 1, gemini: 1, atIsoKyiv: 1 } }
-    )
-      .sort({ at: -1 })
-      .limit(5)
-      .toArray();
-
-    if (prevDocs && prevDocs.length > 0) {
-      const fallback = prevDocs[0];
-      geminiFinal = fallback.gemini;
-
-      const adminId = Number(process.env.ADMIN_CHAT_ID);
-      if (adminId) {
-        try {
-          await bot.telegram.sendMessage(
-            adminId,
-            `❗ Нет Gemini отчёта за ${freshest.atIsoKyiv || freshest.at}\n` +
-            `Взял отчёт за ${fallback.atIsoKyiv || fallback.at}`
-          );
-        } catch (e) {
-          console.error('[ADMIN_NOTIFY_FAIL]', e);
-        }
-      }
-    } else {
-      const adminId = Number(process.env.ADMIN_CHAT_ID);
-      if (adminId) {
-        try {
-          await bot.telegram.sendMessage(
-            adminId,
-            `⚠️ Нет вообще ни одного Gemini отчёта в базе. Последний snapshot: ${freshest.atIsoKyiv || freshest.at}`
-          );
-        } catch {}
-      }
-    }
-  }
-
+  const v2 = freshest.meta?.schemaVersion >= 2;
   const subset = pickSubsetBySymbols(freshest.snapshots, symbols);
-
-  const domNowDoc = isNum(freshest.btcDominancePct) ? freshest : (await findLatestDocWith(db, collection, d => isNum(d?.btcDominancePct)));
-  const domNowVal = isNum(domNowDoc?.btcDominancePct) ? Number(domNowDoc.btcDominancePct) : null;
-  let domDeltaVal = null;
-  if (isNum(domNowDoc?.at) && isNum(domNowVal)) {
-    const target = Number(domNowDoc.at) - 24*3600*1000;
-    const ref = await findClosestWith(db, collection, target, d => isNum(d?.btcDominancePct));
-    const refVal = isNum(ref?.btcDominancePct) ? Number(ref.btcDominancePct) : null;
-    if (isNum(refVal) && refVal !== 0) domDeltaVal = ((domNowVal - refVal) / refVal) * 100;
-  }
-
-  let spxNowDoc = isNum(freshest?.spx?.price) ? freshest : (await findLatestDocWith(db, collection, d => isNum(d?.spx?.price)));
-  const spxNowPrice = isNum(spxNowDoc?.spx?.price) ? Number(spxNowDoc.spx.price) : null;
-  let spxNowPct = isNum(spxNowDoc?.spx?.pct) ? Number(spxNowDoc.spx.pct) : null;
-  if (isNum(spxNowDoc?.at) && isNum(spxNowPrice)) {
-    const target = Number(spxNowDoc.at) - 24*3600*1000;
-    const ref = await findClosestWith(db, collection, target, d => isNum(d?.spx?.price));
-    const refPrice = isNum(ref?.spx?.price) ? Number(ref.spx.price) : null;
-    if (isNum(refPrice) && refPrice !== 0) spxNowPct = ((spxNowPrice - refPrice)/refPrice)*100;
-  }
-  const spx = { price: isNum(spxNowPrice) ? spxNowPrice : null, pct: isNum(spxNowPct) ? spxNowPct : null, src: spxNowDoc?.spx?.src || null };
-
-  const totals = freshest?.totals ?? null;
-
-  const fgiNow = isNum(freshest?.snapshots?.BTC?.fgiValue) ? Number(freshest.snapshots.BTC.fgiValue) : null;
-  let fgiDelta = null;
-  if (isNum(freshest?.at) && isNum(fgiNow)) {
-    const target = Number(freshest.at) - 24*3600*1000;
-    const ref = await findClosestWith(db, collection, target, d => isNum(d?.snapshots?.BTC?.fgiValue));
-    const refVal = isNum(ref?.snapshots?.BTC?.fgiValue) ? Number(ref.snapshots.BTC.fgiValue) : null;
-    if (isNum(refVal)) fgiDelta = fgiNow - refVal;
-  }
-
+  const fgi = freshest.snapshots?.BTC?.fgiValue;
+  const fgiNow = isNum(fgi) && fgi >= 0 && fgi <= 100 ? fgi : null;
+  const dom = freshest.btcDominancePct;
+  const domNowVal = isNum(dom) && dom > 0 && dom <= 100 && !freshest.meta?.stale?.btcDominancePct ? dom : null;
+  const domDeltaVal = v2 && domNowVal !== null ? freshest.btcDominanceDeltaPp : null;
+  const fgiDelta = v2 && fgiNow !== null ? freshest.meta?.fgiDeltaPoints : null;
+  const fspx = freshest.spx;
+  const spx = v2 && fspx?.session && ['^GSPC','STOOQ_^SPX'].includes(fspx?.src) ? fspx : null;
+  const totals = freshest.totals ?? null;
   const leadersTop = freshest?.capTop && Array.isArray(freshest.capTop.absTop10)
-    ? { windowLabel: freshest.capTop.windowLabel || '', items: freshest.capTop.absTop10 }
+    ? { windowLabel: freshest.capTop.windowLabel || '', scanned:freshest.capTop.scanned, complete:freshest.capTop.complete, items: v2 ? freshest.capTop.absTop10.filter(r=>r && isNum(r.oiPct) && isNum(r.cvdUsd)) : [] }
     : null;
 
   const result = {
     ok:true,
+    key:keyFor(freshest),
     snapshots: subset,
     fetchedAt: freshest.at,
     atIsoKyiv: freshest.atIsoKyiv || '',
     btcDominancePct: isNum(domNowVal) ? domNowVal : null,
-    btcDominanceDelta: isNum(domDeltaVal) ? domDeltaVal : null,
+    btcDominanceDeltaPp: isNum(domDeltaVal) ? domDeltaVal : null,
     spx,
     totals,
     fgiNow: isNum(fgiNow) ? fgiNow : null,
     fgiDelta: isNum(fgiDelta) ? fgiDelta : null,
-    oiCvdBTC: freshest?.oiCvd?.BTC || null,
-    oiCvdETH: freshest?.oiCvd?.ETH || null,
+    oiCvdBTC: v2 ? freshest?.oiCvd?.BTC || null : null,
+    oiCvdETH: v2 ? freshest?.oiCvd?.ETH || null : null,
     leadersTop,
     cryptoquant: freshest.cryptoquant || null,
-    gemini: geminiFinal,
+    gemini: v2 ? freshest.gemini || null : null,
     macro: freshest.macro || null
   };
 
-  _snapCache.set(cacheKey, { ts: now, data: result });
+  if (key === null) _snapCache.set(cacheKey, { ts: now, data: result });
   return result;
 }
 
@@ -532,7 +429,7 @@ export async function buildMorningReportParts(
   const m2  = extras?.macro?.m2  || null;
 
   const priceLine = (sym) => {
-    const pct = Number(sym?.pct24);
+    const pct = n(sym?.pct24);
     const circ = circleByDelta(pct);
     const pctTxt = Number.isFinite(pct)
       ? `${circ} (${B(`${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`)} ${T.over24h})`
@@ -544,7 +441,7 @@ export async function buildMorningReportParts(
   };
 
   const fgiLine = (sym) => {
-    const v = Number(sym?.fgiValue);
+    const v = n(sym?.fgiValue);
     if (!Number.isFinite(v)) return '—';
     const cls = fgiClassFromValue(v, isEn);
     const bar = fearGreedBarColorized(v);
@@ -552,8 +449,8 @@ export async function buildMorningReportParts(
   };
 
   const volumeLine = (sym) => {
-    const vol = Number(sym?.vol24);
-    const deltaPct = Number(sym?.volDeltaPct);
+    const vol = n(sym?.vol24);
+    const deltaPct = n(sym?.volDeltaPct);
     const circ = circleByDelta(deltaPct);
     const abbrVal = Number.isFinite(vol) ? abbrevWithUnit(vol, isEn) : '';
     const abbr = abbrVal ? B(abbrVal) : '—';
@@ -564,7 +461,7 @@ export async function buildMorningReportParts(
   };
 
   const rsiLine = (sym) => {
-    const now = Number(sym?.rsi14), prev = Number(sym?.rsi14Prev);
+    const now = n(sym?.rsi14), prev = n(sym?.rsi14Prev);
     if(!Number.isFinite(now)) return '—';
     const base = B(isEn?humanFmtEN(now):humanFmt(now));
     if(Number.isFinite(prev)){
@@ -577,11 +474,11 @@ export async function buildMorningReportParts(
   };
 
   const fundingLine = (sym) => {
-    const now = Number(sym?.fundingNow);
-    const prev = Number(sym?.fundingPrev);
-    if(!Number.isFinite(now) || nearZero(now)) return '—';
+    const now = n(sym?.fundingNow);
+    const prev = n(sym?.fundingPrev);
+    if(!Number.isFinite(now)) return '—';
     const base = B(fmtFunding(now));
-    if(Number.isFinite(prev) && !nearZero(prev)){
+    if(Number.isFinite(prev)){
       const d = now - prev;
       const circ = circleByDelta(d);
       const bps = d * 10000;
@@ -593,6 +490,7 @@ export async function buildMorningReportParts(
 
   const head=[];
   head.push(`📊 ${BU(T.report)}`);
+  if (freshness(tsEpoch,isEn)) head.push(freshness(tsEpoch,isEn));
   head.push('');
 
   head.push(BU(T.price));
@@ -604,12 +502,12 @@ export async function buildMorningReportParts(
   head.push(BU(T.dom));
   {
     const domPct = typeof extras?.btcDominancePct === 'number' ? extras.btcDominancePct : null;
-    const domDelta = typeof extras?.btcDominanceDelta === 'number' ? extras.btcDominanceDelta : null;
+    const domDelta = typeof extras?.btcDominanceDeltaPp === 'number' ? extras.btcDominanceDeltaPp : null;
     const domParts = [];
     if (Number.isFinite(domPct)) domParts.push(B(`${domPct.toFixed(2)}%`));
     if (Number.isFinite(domDelta)) {
       const circ = circleByDelta(domDelta);
-      domParts.push(`${circ} (${B(`${domDelta > 0 ? '+' : ''}${domDelta.toFixed(2)}%`)} ${T.over24h})`);
+      domParts.push(`${circ} (${B(`${domDelta > 0 ? '+' : ''}${domDelta.toFixed(2)} ${isEn?'pp':'п.п.'}`)} ${T.over24h})`);
     }
     head.push(`${domParts.length ? domParts.join(' ') : '—'}`);
   }
@@ -633,9 +531,9 @@ export async function buildMorningReportParts(
     if (Number.isFinite(p)) parts.push(B(isEn ? humanFmtEN(p) : humanFmt(p)));
     if (Number.isFinite(pct)) {
       const circ = circleByDelta(pct);
-      parts.push(`${circ} (${B(`${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`)} ${T.over24h})`);
+      parts.push(`${circ} (${B(`${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`)} ${isEn?'vs previous close':'к предыдущему закрытию'})`);
     }
-    head.push(`• S&P 500: ${parts.length ? parts.join(' ') : '—'}`);
+    head.push(`• S&P 500${extras.spx?.session?' ('+extras.spx.session+')':''}: ${parts.length ? parts.join(' ') : '—'}`);
   }
 
   {
@@ -662,7 +560,7 @@ export async function buildMorningReportParts(
     if (Number.isFinite(now)) parts.push(B(`${m2T.toFixed(2)} ${isEn ? 'T' : 'трлн'}`));
     if (Number.isFinite(pct)) {
       const circ = circleByDelta(pct);
-      parts.push(`${circ} (${B(`${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`)} ${T.over24h})`);
+      parts.push(`${circ} (${B(`${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`)} ${isEn?'vs previous month':'к прошлому месяцу'})`);
     }
     head.push(`• M2: ${parts.length ? parts.join(' ') : '—'}`);
   }
@@ -705,6 +603,7 @@ export async function buildMorningReportParts(
   if (extras?.leadersTop && Array.isArray(extras.leadersTop.items) && extras.leadersTop.items.length){
     const expl = isEn ? '(asset: OI Δ (30m) | CVD (30m))' : '(монета: OI Δ (30м) | CVD (30м))';
     head.push(`${BU(T.leaders)} ${expl}`);
+    if(isNum(extras.leadersTop.scanned)) head.push((isEn?'Complete instruments: ':'С полными данными: ')+extras.leadersTop.complete+'/'+extras.leadersTop.scanned);
 
     const deriveEmoji = (oiPct, cvdUsd) => {
       const oi = Number(oiPct), usd = Number(cvdUsd);
@@ -768,8 +667,8 @@ export async function buildMorningReportParts(
   if (snapshots.BTC) head.push(`• BTC: ${fundingLine((snapshots.BTC)||{})}`);
   if (snapshots.ETH) head.push(`• ETH: ${fundingLine((snapshots.ETH)||{})}`);
   head.push('');
-  const rBbar = `${riskBar(scoreBTC)} ${B(`${Math.round(scoreBTC*100)}%`)}`;
-  const rEbar = `${riskBar(scoreETH)} ${B(`${Math.round(scoreETH*100)}%`)}`;
+  const rBbar = scoreBTC === null ? '—' : `${riskBar(scoreBTC)} ${B(`${Math.round(scoreBTC*100)}%`)}`;
+  const rEbar = scoreETH === null ? '—' : `${riskBar(scoreETH)} ${B(`${Math.round(scoreETH*100)}%`)}`;
   head.push(BU(T.risks));
   if (snapshots.BTC) head.push(`• BTC:\n${rBbar}`);
   if (snapshots.ETH) head.push(`• ETH:\n${rEbar}`);
@@ -866,6 +765,7 @@ export async function buildMorningReportParts(
   plan.push(BU(T.plan));
   plan.push('');
   const planLines = (label, score, oi, snap) => {
+    if (!isNum(score)) return [label+': '+(isEn ? 'insufficient data' : 'недостаточно данных')];
     const pct = Math.round(score*100);
     const regime =
       pct >= 60 ? (isEn?'Reduce exposure':'Снижать экспозицию') :
@@ -873,7 +773,7 @@ export async function buildMorningReportParts(
           pct >= 10 ? (isEn?'Confirmations only':'Только по подтверждению') :
             (isEn?'Hold / gentle DCA':'Держать / мягкий DCA');
     const oiTxt = oi ? `${oi.verdictEmoji||'⚪️'} ${verdictLabelFromEmoji(oi.verdictEmoji, isEn)}` : (isEn?'—':'—');
-    const fundNow = Number(snap?.fundingNow);
+    const fundNow = n(snap?.fundingNow);
     const fundNote = Number.isFinite(fundNow)
       ? (Math.abs(fundNow)>0.0003 ? (isEn?'elevated funding — trim risk':'повышенный funding — риск поджать')
         : (isEn?'moderate funding':'умеренный funding'))
@@ -902,20 +802,20 @@ export function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoc
   const isEn = String(lang).toLowerCase().startsWith('en');
   const T = isEn ? {
     short:'SHORT REPORT',
-    market:'Market',
+    market:'Fear & Greed Index',
     btc:'BTC',
     eth:'ETH',
-    gold:'Gold',
+    gold:'PAXG',
     total:'Total',
     rsi:'RSI (BTC)',
     dom:'BTC.D',
     ratio:'BTC/ETH'
   } : {
     short:'КРАТКИЙ ОТЧЕТ',
-    market:'Рынок',
+    market:'Индекс страха и жадности',
     btc:'BTC',
     eth:'ETH',
-    gold:'Золото',
+    gold:'PAXG',
     total:'Total',
     rsi:'RSI (BTC)',
     dom:'BTC.D',
@@ -930,15 +830,10 @@ export function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoc
   const ratioDelta = (Number.isFinite(btc.pct24) && Number.isFinite(eth.pct24)) ? (((1+btc.pct24/100)/(1+eth.pct24/100))-1)*100 : null;
 
   const domPct = Number.isFinite(extras?.btcDominancePct) ? Number(extras.btcDominancePct) : null;
-  const domDelta = Number.isFinite(extras?.btcDominanceDelta) ? Number(extras.btcDominanceDelta) : null;
+  const domDelta = Number.isFinite(extras?.btcDominanceDeltaPp) ? Number(extras.btcDominanceDeltaPp) : null;
 
   const fgiNow = Number.isFinite(extras?.fgiNow) ? Number(extras.fgiNow) : (Number.isFinite(btc.fgiValue) ? Number(btc.fgiValue) : null);
   const fgiDeltaAbs = Number.isFinite(extras?.fgiDelta) ? Number(extras.fgiDelta) : null;
-  const fgiPrev = (Number.isFinite(fgiNow) && Number.isFinite(fgiDeltaAbs)) ? (fgiNow - fgiDeltaAbs) : null;
-  const fgiDeltaPct = (Number.isFinite(fgiDeltaAbs) && Number.isFinite(fgiPrev) && fgiPrev !== 0)
-    ? (fgiDeltaAbs / Math.abs(fgiPrev)) * 100
-    : null;
-
   const goldPct = Number.isFinite(paxg.pct24) ? Number(paxg.pct24) : null;
   const goldPrice = Number.isFinite(paxg.price) ? (isEn?`$${humanFmtEN(paxg.price)}`:`$${humanFmt(paxg.price)}`) : null;
 
@@ -950,7 +845,7 @@ export function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoc
   const mcapNow = Number.isFinite(mcap?.total) ? Number(mcap.total) : null;
   const mcapPct = Number.isFinite(mcap?.d1) ? Number(mcap.d1) : null;
 
-  const arrow = (v) => Number.isFinite(v) ? (v>0 ? '↗' : (v<0 ? '↘' : '→')) : '→';
+  const arrow = (v) => Number.isFinite(v) ? (v>0 ? '↗' : (v<0 ? '↘' : '→')) : '';
   const pctFmt = (v) => Number.isFinite(v) ? `${v>0?'+':''}${v.toFixed(2)}%` : '—';
   const priceFmt = (v) => Number.isFinite(v) ? (isEn?`$${humanFmtEN(v)}`:`$${humanFmt(v)}`) : '—';
   const capFmtTight = (v) => {
@@ -958,18 +853,18 @@ export function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoc
     return (isEn ? abbrevWithUnit(v, true) : abbrevWithUnit(v, false)).replace(/ (?=[A-Za-zА-Яа-яЁё.]+$)/, '');
   };
   const ratioFmt = (v) => Number.isFinite(v) ? v.toFixed(4) : '—';
-  const circ = (v) => circleByDelta(Number(v));
+  const circ = (v) => (isNum(v) ? circleByDelta(v) : '');
 
   const footerHtml = buildSnapshotFooter(isEn, tsEpoch, tsIsoKyiv);
 
   const lines = [];
   lines.push(`📌 ${BU(T.short)}`);
+  if (freshness(tsEpoch,isEn)) lines.push(freshness(tsEpoch,isEn));
   lines.push('');
 
-  const fgiLabelTxt = Number.isFinite(fgiNow)
-    ? (isEn ? `${fgiNow} - ${fgiClassFromValue(fgiNow,true)}` : `${fgiNow} - ${fgiClassFromValue(fgiNow,false)}`)
-    : '—';
-  lines.push(`${circ(fgiDeltaPct)} ${T.market}: ${arrow(fgiDeltaPct)} ${pctFmt(fgiDeltaPct)} (${B(fgiLabelTxt)})`);
+  const fgiLabelTxt = isNum(fgiNow) ? fgiNow+'/100 · '+fgiClassFromValue(fgiNow,isEn) : '—';
+  const change = isNum(fgiDeltaAbs) ? ' ('+(fgiDeltaAbs>0?'+':'')+fgiDeltaAbs+(isEn?' pts':' п.')+')' : '';
+  lines.push(T.market+': '+B(fgiLabelTxt)+change);
 
   lines.push(`${circ(btc.pct24)} ${T.btc}: ${arrow(btc.pct24)} ${pctFmt(btc.pct24)} (${B(priceFmt(btc.price))})`);
   lines.push(`${circ(eth.pct24)} ${T.eth}: ${arrow(eth.pct24)} ${pctFmt(eth.pct24)} (${B(priceFmt(eth.price))})`);
@@ -982,7 +877,7 @@ export function buildShortReportParts(snapshots, lang='ru', tsIsoKyiv='', tsEpoc
   lines.push(`${circ(rsiDelta)} ${T.rsi}: ${arrow(rsiDelta)} ${rsiDeltaTxt} (${rsiValTxt})`);
 
   const domPctTxt = Number.isFinite(domPct) ? `${domPct.toFixed(2)}%` : '—';
-  lines.push(`${circ(domDelta)} ${T.dom}: ${arrow(domDelta)} ${pctFmt(domDelta)} (${B(domPctTxt)})`);
+  lines.push(`${circ(domDelta)} ${T.dom}: ${arrow(domDelta)} ${isNum(domDelta)?(domDelta>0?'+':'')+domDelta.toFixed(2)+(isEn?' pp':' п.п.'):'—'} (${B(domPctTxt)})`);
 
   lines.push(`${circ(ratioDelta)} ${T.ratio}: ${arrow(ratioDelta)} ${pctFmt(ratioDelta)} (${B(ratioFmt(ratioNow))})`);
 
@@ -1007,7 +902,7 @@ export async function broadcastMarketSnapshot(bot, { batchSize=MARKET_BATCH_SIZE
   const snap = await getMarketSnapshot(['BTC','ETH','PAXG']).catch(()=>null);
   if (!snap?.ok) return { ok:false, reason:'snapshot_failed', delivered:0, users:recipients.length };
 
-  const { snapshots, atIsoKyiv, fetchedAt, btcDominancePct, btcDominanceDelta, spx, totals, fgiNow, fgiDelta, oiCvdBTC, oiCvdETH, leadersTop, cryptoquant } = snap;
+  const { snapshots, atIsoKyiv, fetchedAt, btcDominancePct, btcDominanceDeltaPp, spx, totals, fgiNow, fgiDelta, oiCvdBTC, oiCvdETH, leadersTop, cryptoquant } = snap;
 
   let delivered = 0;
   for (let i = 0; i < recipients.length; i += batchSize) {
@@ -1022,7 +917,7 @@ export async function broadcastMarketSnapshot(bot, { batchSize=MARKET_BATCH_SIZE
           fetchedAt,
           {
             btcDominancePct,
-            btcDominanceDelta,
+            btcDominanceDeltaPp,
             spx,
             totals,
             fgiNow,
@@ -1035,10 +930,7 @@ export async function broadcastMarketSnapshot(bot, { batchSize=MARKET_BATCH_SIZE
           }
         );
         const isEn = String(lang).toLowerCase().startsWith('en');
-        const kb = { inline_keyboard: [[
-            { text: isEn ? 'AI recommendations' : 'Рекомендации ИИ', callback_data: 'market_ai' },
-            { text: isEn ? 'Guide' : 'Справка', callback_data: 'market_help' }
-          ]] };
+        const kb = reportKeys(isEn,snap,'full');
         await bot.telegram.sendMessage(u.userId, parts.headHtml + '\n' + parts.footerHtml, { parse_mode:'HTML', reply_markup: kb });
         delivered++;
       } catch (err) {
@@ -1074,7 +966,7 @@ export async function sendMarketReportToUser(bot, userId){
     snap.fetchedAt ?? null,
     {
       btcDominancePct: snap.btcDominancePct,
-      btcDominanceDelta: snap.btcDominanceDelta,
+      btcDominanceDeltaPp: snap.btcDominanceDeltaPp,
       spx: snap.spx,
       totals: snap.totals,
       fgiNow: snap.fgiNow,
@@ -1087,10 +979,7 @@ export async function sendMarketReportToUser(bot, userId){
     }
   );
   const isEn = String(lang).toLowerCase().startsWith('en');
-  const kb = { inline_keyboard: [[
-      { text: isEn ? 'AI recommendations' : 'Рекомендации ИИ', callback_data: 'market_ai' },
-      { text: isEn ? 'Guide' : 'Справка', callback_data: 'market_help' }
-    ]] };
+  const kb = reportKeys(isEn,snap,'full');
   await bot.telegram.sendMessage(userId, parts.headHtml + '\n' + parts.footerHtml, { parse_mode:'HTML', reply_markup: kb });
   return { ok:true };
 }
@@ -1104,26 +993,23 @@ export async function sendShortReportToUser(bot, userId){
     lang,
     snap.atIsoKyiv || '',
     snap.fetchedAt ?? null,
-    { btcDominancePct: snap.btcDominancePct, btcDominanceDelta: snap.btcDominanceDelta, totals: snap.totals, fgiNow: snap.fgiNow, fgiDelta: snap.fgiDelta }
+    { btcDominancePct: snap.btcDominancePct, btcDominanceDeltaPp: snap.btcDominanceDeltaPp, totals: snap.totals, fgiNow: snap.fgiNow, fgiDelta: snap.fgiDelta }
   );
   const isEn = String(lang).toLowerCase().startsWith('en');
-  const kb = { inline_keyboard: [[
-      { text: isEn ? 'AI recommendations' : 'Рекомендации ИИ', callback_data: 'market_ai' },
-      { text: isEn ? 'Guide' : 'Справка', callback_data: 'market_help' }
-    ]] };
+  const kb = reportKeys(isEn,snap,'short');
   await bot.telegram.sendMessage(userId, shortHtml + '\n' + footerHtml, { parse_mode:'HTML', reply_markup: kb });
   return { ok:true };
 }
 
-export async function editReportMessageWithHelp(ctx){
+export async function editReportMessageWithHelp(ctx,key){
   try {
     const userId = ctx.from?.id;
     const lang = await resolveUserLang(userId).catch(()=> 'ru');
     const isEn = String(lang).toLowerCase().startsWith('en');
     const okText = isEn ? 'Done.' : 'Готово.';
-    const snap=await getMarketSnapshot(['BTC','ETH','PAXG']);
+    const snap=await getMarketSnapshot(['BTC','ETH','PAXG'],key);
     if(!snap?.ok) {
-      await ctx.answerCbQuery(isEn?'Error':'Ошибка');
+      await ctx.answerCbQuery(gone(isEn));
       return;
     }
     const parts = await buildMorningReportParts(
@@ -1133,7 +1019,7 @@ export async function editReportMessageWithHelp(ctx){
       snap.fetchedAt ?? null,
       {
         btcDominancePct: snap.btcDominancePct,
-        btcDominanceDelta: snap.btcDominanceDelta,
+        btcDominanceDeltaPp: snap.btcDominanceDeltaPp,
         spx: snap.spx,
         totals: snap.totals,
         fgiNow: snap.fgiNow,
@@ -1145,10 +1031,7 @@ export async function editReportMessageWithHelp(ctx){
         macro: snap.macro || null,
       }
     );
-    const kb = { inline_keyboard: [[
-        { text: isEn ? 'AI recommendations' : 'Рекомендации ИИ', callback_data: 'market_ai' },
-        { text: isEn ? 'Full report'  : 'Полный отчёт',   callback_data: 'market_full'  }
-      ]] };
+    const kb = reportKeys(isEn,snap,'guide');
     await ctx.reply(parts.helpHtml + '\n' + parts.footerHtml, { parse_mode:'HTML', reply_markup: kb });
     await ctx.answerCbQuery(okText);
   } catch {

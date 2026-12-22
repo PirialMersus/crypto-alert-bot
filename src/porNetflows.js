@@ -12,7 +12,7 @@ export async function buildPorNetflowsBlock(lang = 'ru', options = {}) {
   const B = (s) => `<b>${esc(s)}</b>`;
 
   const num = (v) => {
-    const n = Number(v);
+    const n = typeof v === 'number' ? v : NaN;
     return Number.isFinite(n) ? n : NaN;
   };
 

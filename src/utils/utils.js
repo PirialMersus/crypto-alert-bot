@@ -1,4 +1,5 @@
 // src/utils/utils.js
+import { reportKeys,gone } from './reportSnapshot.js';
 import {getUserAlertsOrder, resolveUserLang, statsCache} from "../cache.js";
 import {
   CACHE_TTL, CREATOR_ID,
@@ -140,13 +141,7 @@ export async function handleMarketSnapshotRequest(ctx) {
       if (res?.ok) {
         return;
       }
-      const snap = await getMarketSnapshot(['BTC', 'ETH']).catch(() => null);
-      if (!snap?.ok) {
-        await ctx.reply(isEn ? '⚠️ Не удалось собрать данные.' : '⚠️ Не удалось собрать данные.');
-        return;
-      }
-      const html = await buildMorningReportHtml(snap.snapshots, pref, snap.atIsoKyiv, snap.fetchedAt);
-      await ctx.reply(html, {parse_mode: 'HTML'});
+      await ctx.reply(isEn?'No market snapshot is available. Try again later.':'Снимок рынка недоступен. Попробуй позже.');
     } catch (e) {
       try {
         console.error('[handleMarketSnapshotRequest]', e?.stack || String(e));
@@ -541,15 +536,14 @@ export function extractReportTimeLine(reportHtml) {
   return m ? m[1].trim() : null;
 }
 
-export async function editReportMessageToFull(ctx){
+export async function editReportMessageToFull(ctx,key){
   try{
     const userId = ctx.from?.id;
     const lang = await resolveUserLang(userId).catch(()=> 'ru');
     const isEn = String(lang).toLowerCase().startsWith('en');
-    const snap=await getMarketSnapshot(['BTC','ETH','PAXG']);
-    console.log("📥 RAW SNAP FROM DB:", JSON.stringify(snap, null, 2));
+    const snap=await getMarketSnapshot(['BTC','ETH','PAXG'],key);
     if(!snap?.ok) {
-      await ctx.answerCbQuery(isEn?'Error':'Ошибка');
+      await ctx.answerCbQuery(gone(isEn),{show_alert:true});
       return;
     }
     const parts = await buildMorningReportParts(
@@ -559,7 +553,7 @@ export async function editReportMessageToFull(ctx){
       snap.fetchedAt ?? null,
       {
         btcDominancePct: snap.btcDominancePct,
-        btcDominanceDelta: snap.btcDominanceDelta,
+        btcDominanceDeltaPp: snap.btcDominanceDeltaPp,
         spx: snap.spx,
         totals: snap.totals,
         fgiNow: snap.fgiNow,
@@ -571,10 +565,7 @@ export async function editReportMessageToFull(ctx){
         macro: snap.macro || null,
       }
     );
-    const kb = { inline_keyboard: [[
-        { text: isEn ? 'AI recommendations' : 'Рекомендации ИИ', callback_data: 'market_ai' },
-        { text: isEn ? 'Guide' : 'Справка', callback_data: 'market_help' }
-      ]] };
+    const kb = reportKeys(isEn,snap,'full');
     await ctx.editMessageText(parts.headHtml + '\n' + parts.footerHtml, { parse_mode:'HTML', reply_markup: kb });
     await ctx.answerCbQuery(isEn?'Done.':'Готово.');
   } catch {
@@ -583,14 +574,14 @@ export async function editReportMessageToFull(ctx){
 }
 
 
-export async function editReportMessageToShort(ctx){
+export async function editReportMessageToShort(ctx,key){
   try{
     const userId = ctx.from?.id;
     const lang = await resolveUserLang(userId).catch(()=> 'ru');
     const isEn = String(lang).toLowerCase().startsWith('en');
-    const snap=await getMarketSnapshot(['BTC','ETH','PAXG']);
+    const snap=await getMarketSnapshot(['BTC','ETH','PAXG'],key);
     if(!snap?.ok) {
-      await ctx.answerCbQuery(isEn?'Error':'Ошибка');
+      await ctx.answerCbQuery(gone(isEn),{show_alert:true});
       return;
     }
     const { shortHtml, footerHtml } = buildShortReportParts(
@@ -598,12 +589,9 @@ export async function editReportMessageToShort(ctx){
       lang,
       snap.atIsoKyiv || '',
       snap.fetchedAt ?? null,
-      { btcDominancePct: snap.btcDominancePct, btcDominanceDelta: snap.btcDominanceDelta, totals: snap.totals, fgiNow: snap.fgiNow, fgiDelta: snap.fgiDelta }
+      { btcDominancePct: snap.btcDominancePct, btcDominanceDeltaPp: snap.btcDominanceDeltaPp, totals: snap.totals, fgiNow: snap.fgiNow, fgiDelta: snap.fgiDelta }
     );
-    const kb = { inline_keyboard: [[
-        { text: isEn ? 'AI recommendations' : 'Рекомендации ИИ', callback_data: 'market_ai' },
-        { text: isEn ? 'Guide' : 'Справка', callback_data: 'market_help' }
-      ]] };
+    const kb = reportKeys(isEn,snap,'short');
     await ctx.editMessageText(shortHtml + '\n' + footerHtml, { parse_mode:'HTML', reply_markup: kb });
     await ctx.answerCbQuery(isEn?'Done.':'Готово.');
   } catch {
